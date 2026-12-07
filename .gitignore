@@ -1,0 +1,41 @@
+# macOS / Windows
+.DS_Store
+Thumbs.db
+Desktop.ini
+
+# Python environments and caches
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.egg-info/
+
+# Zephyr build and test outputs (including nested apps)
+build/
+build-*/
+build_*/
+twister-out*/
+compile_commands.json
+
+# Local west configuration
+.west/
+
+# Editor files
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# Local configuration and caches
+.env
+.env.*
+!.env.example
+.cache/
+
+# Generated documentation
+doc/_build*/
+docs/_build*/
