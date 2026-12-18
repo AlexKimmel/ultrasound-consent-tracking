@@ -1,0 +1,14 @@
+/*
+ * Devicetree overlay for BBC micro:bit V2 (nRF52833)
+ * Shared by Board A (Receiver Cluster) and Board B (Transmitter Beacon).
+ */
+
+/ {
+	chosen {
+		zephyr,ieee802154 = &ieee802154;
+	};
+};
+
+&ieee802154 {
+	status = "disabled";
+};
