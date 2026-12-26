@@ -1,0 +1,12 @@
+ /*
+ * Devicetree overlay for BBC micro:bit V2 (nRF52833)
+ * Standalone ultrasound sensor test:
+ *   TRIG -> Edge connector P0 (P0.02)
+ *   ECHO -> Edge connector P1 (P0.03)
+ */
+/ {
+	zephyr,user {
+		trig-gpios = <&gpio0 2 GPIO_ACTIVE_HIGH>;
+		echo-gpios = <&gpio0 3 GPIO_ACTIVE_HIGH>;
+	};
+};
