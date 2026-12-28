@@ -22,7 +22,7 @@ int main(void) {
         return err;
     }
 
-    printk("Bluetooth enabled \n");
+    printk("Bluetooth enabled\n");
 
     err = bt_conn_cb_register(&connection_callbacks);
     if (err) {
@@ -30,7 +30,7 @@ int main(void) {
         return err;
     }
 
-    printk("Connection callback registered \n");
+    printk("Connection callback registered\n");
 
     err = adv_start();
     if (err) {
@@ -38,10 +38,21 @@ int main(void) {
         return err;
     }
 
-    printk("Advertising started \n");
+    printk("Advertising start queued\n");
 
     while (1) {
-        printk("Loop iteration \n");
+        const float test_temperature_c = 22.5f;
+
+        if (notify_temp_enabled) {
+            err = send_notification(
+                receiver_temp_value_attr,
+                &test_temperature_c,
+                sizeof(test_temperature_c)
+            );
+            if (err) {
+                printk("Temperature notification failed (err %d)\n", err);
+            }
+        }
 
         k_sleep(K_MSEC(1000));
     }

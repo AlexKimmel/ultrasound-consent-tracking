@@ -1,6 +1,7 @@
 #ifndef GATT_PERIPHERAL_H
 #define GATT_PERIPHERAL_H
 
+#include <stdbool.h>
 #include <stdint.h>
 #include <zephyr/kernel.h>
 #include <zephyr/drivers/sensor.h>
@@ -21,11 +22,14 @@ void on_disconnected(struct bt_conn *conn, uint8_t reason);
 
 void on_recycled(void);
 
-uint8_t adv_start(void);
+int adv_start(void);
 
-int send_notification(struct bt_conn *conn, const struct bt_gatt_attr *attr, const void *data, uint16_t len);
+int send_notification(const struct bt_gatt_attr *attr, const void *data, uint16_t len);
 
+extern const struct bt_gatt_attr * const receiver_temp_value_attr;
+extern const struct bt_gatt_attr * const receiver_cluster_value_attr;
+extern bool notify_temp_enabled;
+extern bool notify_ultrasound_enabled;
 extern struct bt_conn_cb connection_callbacks;
-
 
 #endif /* GATT_PERIPHERAL_H */
