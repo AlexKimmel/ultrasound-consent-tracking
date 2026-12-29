@@ -2,3 +2,10 @@
  * Devicetree overlay for BBC micro:bit V2 (nRF52833)
  * Board A (Receiver Cluster).
  */
+
+ / {
+	zephyr,user {
+		trig-gpios = <&gpio0 2 GPIO_ACTIVE_HIGH>;
+		echo-gpios = <&gpio0 3 GPIO_ACTIVE_HIGH>;
+	};
+};

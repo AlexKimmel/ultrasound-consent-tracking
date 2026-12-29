@@ -2,3 +2,9 @@
  * Devicetree overlay for BBC micro:bit V2 (nRF52833)
  * Board B (Transmitter Beacon).
  */
+ 
+ / {
+	zephyr,user {
+		trig-gpios = <&gpio0 2 GPIO_ACTIVE_HIGH>;
+	};
+};

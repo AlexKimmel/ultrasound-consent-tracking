@@ -1,23 +1,52 @@
 /*
  * Board A: Receiver Cluster (BBC micro:bit V2, nRF52833)
  * Direct NRF_RADIO 2 Mbps 2-way handshake: CMD_FIRE -> CMD_OK
+ * Starts listening for ECHO only after receiving CMD_OK, using an edge IRQ.
+ * Logs raw timing fields so linear scale vs. fixed offset can be verified.
  */
 
 #include "radio.h"
 
+#include <stdbool.h>
 #include <stdint.h>
+#include <zephyr/device.h>
+#include <zephyr/drivers/gpio.h>
 #include <zephyr/sys/printk.h>
 
-#define PING_INTERVAL_MS     50
+#define PING_INTERVAL_MS     100
 #define HANDSHAKE_TIMEOUT_MS 15
+#define ECHO_TIMEOUT_MS      30      /* ~10.3 m one-way in air */
+
+#define TRIG_PULSE_US        10U
+/*
+ * Test with 1 first (if module needs TRIG to arm ECHO), then try 0 if your
+ * receiver dish is listen-only and shouldn't fire its own acoustic ping.
+ */
+#define RX_SEND_TRIG         1
+
+/*
+ * Two-point linear calibration (disabled by default: scale=1000, offset=0).
+ * After logging a 3rd distance, you can fit:
+ *   calibrated_us = (echo_width_us * CALIB_SCALE_NUM) / 1000 + CALIB_OFFSET_US
+ */
+#define CALIB_SCALE_NUM      1077U
+#define CALIB_OFFSET_US      183
 
 enum radio_state { STATE_IDLE, STATE_TX_FIRE, STATE_WAIT_OK };
+
+static const struct gpio_dt_spec rx_trig =
+	GPIO_DT_SPEC_GET(DT_PATH(zephyr_user), trig_gpios);
+static const struct gpio_dt_spec rx_echo =
+	GPIO_DT_SPEC_GET(DT_PATH(zephyr_user), echo_gpios);
+
+static struct gpio_callback echo_cb_data;
 
 /* Static DMA buffers for NRF_RADIO->PACKETPTR (must stay valid during TX/RX). */
 static uint8_t tx_buf[PKT_LEN];
 static uint8_t rx_buf[PKT_LEN];
 
 static K_SEM_DEFINE(handshake_sem, 0, 1);
+static K_SEM_DEFINE(echo_sem, 0, 1);
 
 static volatile enum radio_state radio_state = STATE_IDLE;
 static volatile uint8_t active_seq;
@@ -26,20 +55,17 @@ static volatile uint32_t t_start_us;
 static volatile uint32_t t_fire_done_us;
 static volatile uint32_t t_end_us;
 
-/*
- * Snapshots the free-running 32-bit NRF_TIMER1 counter (1 us/tick).
- * Unsigned subtraction (t_end - t_start) handles rollover cleanly.
- */
+static volatile bool echo_armed;
+static volatile bool echo_got_rise;
+static volatile uint32_t t_echo_rise_us;
+static volatile uint32_t t_echo_fall_us;
+
 static inline uint32_t timer_now_us(void)
 {
 	NRF_TIMER1->TASKS_CAPTURE[0] = 1U;
 	return NRF_TIMER1->CC[0];
 }
 
-/*
- * Fires whenever NRF_RADIO reaches DISABLED (via END_DISABLE short), so
- * starting the next TXEN or RXEN inside this ISR is always safe.
- */
 static void radio_isr(const void *arg)
 {
 	ARG_UNUSED(arg);
@@ -52,9 +78,7 @@ static void radio_isr(const void *arg)
 
 	switch (radio_state) {
 	case STATE_TX_FIRE:
-		/* CMD_FIRE finished sending; switch straight to RX for CMD_OK. */
 		t_fire_done_us = now_us;
-		/* Prefer PPI + GPIOTE over a blocking pulse inside this ISR. */
 		radio_state = STATE_WAIT_OK;
 		radio_start_rx(rx_buf);
 		break;
@@ -63,13 +87,11 @@ static void radio_isr(const void *arg)
 		if (crc_ok && rx_buf[0] == CMD_OK &&
 		    rx_buf[1] == active_seq && rx_buf[2] == NODE_B &&
 		    rx_buf[3] == NODE_A) {
-			/* Valid reply: record timing/RSSI and wake main loop. */
 			t_end_us = now_us;
 			last_ok_rssi = rssi;
 			radio_state = STATE_IDLE;
 			k_sem_give(&handshake_sem);
 		} else {
-			/* Bad CRC or wrong packet: keep listening until timeout. */
 			radio_start_rx(rx_buf);
 		}
 		break;
@@ -79,11 +101,93 @@ static void radio_isr(const void *arg)
 	}
 }
 
+/*
+ * Captures ECHO rising and falling edges with NRF_TIMER1 when armed.
+ * Signals echo_sem once the falling edge completes.
+ */
+static void echo_isr(const struct device *dev, struct gpio_callback *cb,
+		     uint32_t pins)
+{
+	ARG_UNUSED(dev);
+	ARG_UNUSED(cb);
+	ARG_UNUSED(pins);
+
+	if (!echo_armed) {
+		return;
+	}
+
+	uint32_t now_us = timer_now_us();
+
+	if (gpio_pin_get_dt(&rx_echo) != 0) {
+		if (!echo_got_rise) {
+			t_echo_rise_us = now_us;
+			echo_got_rise = true;
+		}
+	} else if (echo_got_rise) {
+		t_echo_fall_us = now_us;
+		echo_armed = false;
+		k_sem_give(&echo_sem);
+	}
+}
+
+/*
+ * Arms the ECHO edge interrupt (and optionally pulses rx_trig), then waits for
+ * the echo pulse to finish. Outputs both rise latency (from t0_us) and width.
+ */
+static int listen_ultrasound(uint32_t t0_us, uint32_t *out_rise_us,
+			     uint32_t *out_width_us)
+{
+	k_sem_reset(&echo_sem);
+	echo_got_rise = false;
+	echo_armed = true;
+
+#if RX_SEND_TRIG
+	gpio_pin_set_dt(&rx_trig, 1);
+	k_busy_wait(TRIG_PULSE_US);
+	gpio_pin_set_dt(&rx_trig, 0);
+#endif
+
+	if (k_sem_take(&echo_sem, K_MSEC(ECHO_TIMEOUT_MS)) != 0) {
+		echo_armed = false;
+		return -1;
+	}
+
+	*out_rise_us = t_echo_rise_us - t0_us;
+	*out_width_us = t_echo_fall_us - t_echo_rise_us;
+	return 0;
+}
+
 int main(void)
 {
-	printk("Board A booting (2-way FIRE -> OK)...\n");
+	printk("Board A booting (2-way FIRE -> OK -> ultrasound RX)...\n");
 
-	int err = radio_init(radio_isr);
+	if (!gpio_is_ready_dt(&rx_trig) || !gpio_is_ready_dt(&rx_echo)) {
+		printk("GPIO device not ready\n");
+		return 0;
+	}
+
+	int err = gpio_pin_configure_dt(&rx_trig, GPIO_OUTPUT_INACTIVE);
+	if (err != 0) {
+		printk("Failed to configure rx_trig: %d\n", err);
+		return 0;
+	}
+
+	err = gpio_pin_configure_dt(&rx_echo, GPIO_INPUT);
+	if (err != 0) {
+		printk("Failed to configure rx_echo: %d\n", err);
+		return 0;
+	}
+
+	err = gpio_pin_interrupt_configure_dt(&rx_echo, GPIO_INT_EDGE_BOTH);
+	if (err != 0) {
+		printk("Failed to configure ECHO IRQ: %d\n", err);
+		return 0;
+	}
+
+	gpio_init_callback(&echo_cb_data, echo_isr, BIT(rx_echo.pin));
+	gpio_add_callback(rx_echo.port, &echo_cb_data);
+
+	err = radio_init(radio_isr);
 	if (err != 0) {
 		printk("Radio init failed: %d\n", err);
 		return 0;
@@ -97,33 +201,43 @@ int main(void)
 	NRF_TIMER1->TASKS_CLEAR = 1U;
 	NRF_TIMER1->TASKS_START = 1U;
 
-	printk("Ready (2 Mbps NRF_RADIO): ch=%u (%u MHz)\n",
-	       RADIO_CHANNEL, 2400U + RADIO_CHANNEL);
+	printk("Ready (2 Mbps NRF_RADIO): ch=%u (%u MHz), TRIG=P0 (en=%d), ECHO=P1\n",
+	       RADIO_CHANNEL, 2400U + RADIO_CHANNEL, RX_SEND_TRIG);
 
 	uint8_t seq = 0U;
-	uint32_t min_us = UINT32_MAX, max_us = 0U, ok_count = 0U;
-	uint64_t sum_us = 0U;
 
 	while (1) {
 		k_sem_reset(&handshake_sem);
 		active_seq = seq;
 		t_start_us = timer_now_us();
 
+		/* Step 1: Send CMD_FIRE to Board B (Transmitter Beacon) */
 		radio_state = STATE_TX_FIRE;
 		radio_start_tx(tx_buf, CMD_FIRE, seq, NODE_A, NODE_B);
 
+		/* Step 2: Wait for CMD_OK response before listening */
 		if (k_sem_take(&handshake_sem, K_MSEC(HANDSHAKE_TIMEOUT_MS)) == 0) {
-			uint32_t dt = t_end_us - t_start_us;
-			if (dt < min_us) min_us = dt;
-			if (dt > max_us) max_us = dt;
-			sum_us += dt;
-			ok_count++;
+			uint32_t rf_dt = t_end_us - t_start_us;
+			uint32_t t0_us = t_fire_done_us;
+			uint32_t rise_us = 0U;
+			uint32_t echo_width_us = 0U;
 
-			printk("seq=%u dt=%u us [fire=%u ok=%u] "
-			       "(min=%u max=%u avg=%u) rssi=%d\n",
-			       seq, dt, t_fire_done_us - t_start_us,
-			       t_end_us - t_fire_done_us, min_us, max_us,
-			       (uint32_t)(sum_us / ok_count), last_ok_rssi);
+			/* Step 3: Listen on the single ultrasonic receiver */
+			if (listen_ultrasound(t0_us, &rise_us, &echo_width_us) == 0) {
+				int32_t cal_us = (int32_t)((echo_width_us * CALIB_SCALE_NUM) / 1000U)
+						 + CALIB_OFFSET_US;
+				if (cal_us < 0) {
+					cal_us = 0;
+				}
+				/* One-way distance from ECHO width (~0.343 mm/us) */
+				uint32_t dist_mm = ((uint32_t)cal_us * 343U) / 1000U;
+
+				printk("seq=%u rf=%u us rssi=%d | rise=%u us width=%u us dist=%u mm\n",
+				       seq, rf_dt, last_ok_rssi, rise_us, echo_width_us, dist_mm);
+			} else {
+				printk("seq=%u rf=%u us rssi=%d | ultrasound=TIMEOUT\n",
+				       seq, rf_dt, last_ok_rssi);
+			}
 		} else {
 			/* Force radio back to DISABLED cleanly so no stale IRQ fires. */
 			irq_disable(RADIO_IRQn);

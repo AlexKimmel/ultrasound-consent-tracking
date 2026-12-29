@@ -1,17 +1,27 @@
 /*
  * Board B: Transmitter Beacon (BBC micro:bit V2, nRF52833)
- * Direct NRF_RADIO 2 Mbps 2-way responder: CMD_FIRE -> CMD_OK
+ * Direct NRF_RADIO 2 Mbps 2-way responder: CMD_FIRE -> trigger P0 -> CMD_OK
  */
 
 #include "radio.h"
 
 #include <stdint.h>
+#include <zephyr/device.h>
+#include <zephyr/drivers/gpio.h>
 #include <zephyr/sys/printk.h>
 
 /* Delay before replying so Board A finishes TX disable + RX ramp-up. */
 #define TURNAROUND_DELAY_US 60U
+#define TRIG_PULSE_US       10U
+
+#define REMAINING_DELAY_US \
+	((TURNAROUND_DELAY_US > TRIG_PULSE_US) ? \
+	 (TURNAROUND_DELAY_US - TRIG_PULSE_US) : 0U)
 
 enum radio_state { STATE_RX, STATE_TX_OK };
+
+static const struct gpio_dt_spec tx_trig =
+	GPIO_DT_SPEC_GET(DT_PATH(zephyr_user), trig_gpios);
 
 /* Static DMA buffers for NRF_RADIO->PACKETPTR (must stay valid during TX/RX). */
 static uint8_t tx_buf[PKT_LEN];
@@ -24,11 +34,6 @@ static volatile uint32_t fire_count;
 static volatile uint8_t last_fire_seq;
 static volatile int8_t last_fire_rssi;
 
-/*
- * Fires whenever NRF_RADIO reaches DISABLED (via END_DISABLE short).
- * After replying with CMD_OK it re-arms RX; after receiving a valid CMD_FIRE
- * it records telemetry, waits for Board A's turnaround window, and replies.
- */
 static void radio_isr(const void *arg)
 {
 	ARG_UNUSED(arg);
@@ -49,14 +54,20 @@ static void radio_isr(const void *arg)
 	    rx_buf[2] == NODE_A && rx_buf[3] == NODE_B) {
 		uint8_t seq = rx_buf[1];
 
-		/* TODO: Replace with PPI + GPIOTE trigger for P0 ultrasound pulse */
+		/* Fire the single ultrasonic transmitter (10 us HIGH on P0) */
+		gpio_pin_set_dt(&tx_trig, 1);
+		k_busy_wait(TRIG_PULSE_US);
+		gpio_pin_set_dt(&tx_trig, 0);
+
 		fire_count++;
 		last_fire_seq = seq;
 		last_fire_rssi = rssi;
 		k_sem_give(&rx_sem);
 
-		/* TODO: Move TURNAROUND_DELAY_US to a hardware timer when adding P0 */
-		k_busy_wait(TURNAROUND_DELAY_US);
+		/* Wait remaining turnaround window before sending CMD_OK */
+		if (REMAINING_DELAY_US > 0U) {
+			k_busy_wait(REMAINING_DELAY_US);
+		}
 		radio_state = STATE_TX_OK;
 		radio_start_tx(tx_buf, CMD_OK, seq, NODE_B, NODE_A);
 		return;
@@ -68,9 +79,20 @@ static void radio_isr(const void *arg)
 
 int main(void)
 {
-	printk("Board B booting (2-way FIRE -> OK)...\n");
+	printk("Board B booting (2-way FIRE -> P0 TRIG -> OK)...\n");
 
-	int err = radio_init(radio_isr);
+	if (!gpio_is_ready_dt(&tx_trig)) {
+		printk("GPIO device not ready\n");
+		return 0;
+	}
+
+	int err = gpio_pin_configure_dt(&tx_trig, GPIO_OUTPUT_INACTIVE);
+	if (err != 0) {
+		printk("Failed to configure tx_trig: %d\n", err);
+		return 0;
+	}
+
+	err = radio_init(radio_isr);
 	if (err != 0) {
 		printk("Radio init failed: %d\n", err);
 		return 0;
@@ -79,13 +101,20 @@ int main(void)
 	radio_state = STATE_RX;
 	radio_start_rx(rx_buf);
 
-	printk("Listening (2 Mbps NRF_RADIO): ch=%u (%u MHz)\n",
+	printk("Listening (2 Mbps NRF_RADIO): ch=%u (%u MHz), TRIG=P0\n",
 	       RADIO_CHANNEL, 2400U + RADIO_CHANNEL);
 
-	/* Block until radio_isr signals a valid CMD_FIRE, then log outside ISR. */
 	while (1) {
 		k_sem_take(&rx_sem, K_FOREVER);
+
+		/* Take an atomic snapshot so another CMD_FIRE cannot tear values. */
+		irq_disable(RADIO_IRQn);
+		uint8_t seq = last_fire_seq;
+		int8_t rssi = last_fire_rssi;
+		uint32_t count = fire_count;
+		irq_enable(RADIO_IRQn);
+
 		printk("seq=%u rx_fire=OK rssi=%d count=%u\n",
-		       last_fire_seq, last_fire_rssi, fire_count);
+		       seq, rssi, count);
 	}
 }
